@@ -358,7 +358,6 @@ private struct PlanView: View {
     let skipped: [PlannedItem]
     /// Усі файли, які можна вибрати (ті, що переміщуються/копіюються).
     let selectable: [PlannedItem]
-    let sizes: [URL: Int64]
 
     init(plan: SortPlan) {
         self.plan = plan
@@ -384,28 +383,10 @@ private struct PlanView: View {
         self.trash = trash
         self.skipped = skipped
         selectable = groups.flatMap(\.items)
-        var sizes: [URL: Int64] = [:]
-        if plan.isImport {
-            for item in selectable {
-                let size = (try? FileManager.default.attributesOfItem(atPath: item.source.path)[.size] as? NSNumber)?.int64Value
-                sizes[item.source] = size ?? 0
-            }
-        }
-        self.sizes = sizes
-    }
-
-    /// План з урахуванням знятих галочок.
-    private var active: SortPlan { plan.excluding(model.excludedSources) }
-
-    private var bytesToCopy: Int64 {
-        active.items.reduce(0) { sum, item in
-            if case .move = item.action { return sum + (sizes[item.source] ?? 0) }
-            return sum
-        }
     }
 
     var body: some View {
-        let summary = active.summary
+        let summary = model.excludedSources.isEmpty ? self.summary : plan.excluding(model.excludedSources).summary
         VStack(spacing: 0) {
             SummaryBar(summary: summary)
             if plan.isImport {
@@ -456,7 +437,7 @@ private struct PlanView: View {
                             text: model.t("У цій папці немає файлів, які потрібно переміщувати.", "Nothing in this folder needs to be moved.")) { EmptyView() }
             }
             Divider()
-            footer
+            footer(summary)
         }
     }
 
@@ -520,17 +501,17 @@ private struct PlanView: View {
         return model.t("інший формат", "other format")
     }
 
-    private var footer: some View {
+    private func footer(_ summary: PlanSummary) -> some View {
         HStack {
             Button(plan.isImport ? model.t("Скасувати", "Cancel") : model.t("Інша папка", "Other Folder")) { model.reset() }
             Button(model.t("Оновити", "Refresh")) { model.rescan() }
             Spacer()
-            if active.summary.hasWork {
-                Text(footerText).foregroundStyle(.secondary)
-                Button(actionTitle) { model.run() }
+            if summary.hasWork {
+                Text(footerText(summary)).foregroundStyle(.secondary)
+                Button(actionTitle(summary)) { model.run() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-            } else if plan.summary.hasWork {
+            } else if self.summary.hasWork {
                 Text(model.t("Нічого не вибрано", "Nothing selected")).foregroundStyle(.secondary)
             } else if !plan.isImport {
                 Label(model.t("Усе вже відсортовано", "Everything is already sorted"), systemImage: "checkmark.circle.fill")
@@ -541,17 +522,16 @@ private struct PlanView: View {
         .padding(.vertical, 10)
     }
 
-    private var actionTitle: String {
+    private func actionTitle(_ summary: PlanSummary) -> String {
         guard plan.isImport else { return model.t("Сортувати", "Sort") }
-        return active.summary.totalToMove > 0 ? model.t("Імпортувати", "Import") : model.t("Перевірити", "Verify")
+        return summary.totalToMove > 0 ? model.t("Імпортувати", "Import") : model.t("Перевірити", "Verify")
     }
 
-    private var footerText: String {
-        let summary = active.summary
+    private func footerText(_ summary: PlanSummary) -> String {
         if plan.isImport {
             var parts: [String] = []
             if summary.totalToMove > 0 {
-                parts.append(model.t("Скопіювати", "Copy") + ": \(summary.totalToMove) · " + formatBytes(bytesToCopy, model.language))
+                parts.append(model.t("Скопіювати", "Copy") + ": \(summary.totalToMove) · " + formatBytes(summary.bytesToCopy, model.language))
             }
             if summary.alreadyImported > 0 { parts.append(model.t("вже є", "already there") + ": \(summary.alreadyImported)") }
             return parts.joined(separator: ", ")
@@ -685,11 +665,16 @@ private struct Thumbnail: View {
     @Environment(SorterModel.self) private var model
     let url: URL
     let kind: FileKind
+    @StateObject private var preview = Preview()
+
+    private final class Preview: ObservableObject {
+        @Published var image: NSImage?
+    }
 
     var body: some View {
         let size = ThumbnailStore.size
         Group {
-            if let image = model.thumbnails.images[url] {
+            if let image = preview.image {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -701,7 +686,12 @@ private struct Thumbnail: View {
         .frame(width: size.width, height: size.height)
         .background(.quaternary.opacity(0.4))
         .clipShape(RoundedRectangle(cornerRadius: 5))
-        .onAppear { model.thumbnails.request(url) }
+        .task(id: url) {
+            preview.image = nil
+            let result = await model.thumbnails.image(for: url)
+            if !Task.isCancelled { preview.image = result }
+        }
+        .onDisappear { preview.image = nil }
     }
 }
 
@@ -856,6 +846,8 @@ private struct ResultLayout<Buttons: View>: View {
 
     private func text(for reason: SortReport.Failure.Reason) -> String {
         switch reason {
+        case .primaryFailed:
+            return model.t("Пропущено через помилку основного файлу", "Skipped because the main file failed")
         case .checksumMismatch:
             return model.t("Копія не збігається з оригіналом (помилка читання картки або запису на диск)",
                            "The copy doesn't match the original (card read or disk write error)")

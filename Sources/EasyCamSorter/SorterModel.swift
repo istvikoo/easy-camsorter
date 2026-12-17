@@ -125,7 +125,7 @@ final class SorterModel {
     }
 
     private var task: Task<Void, Never>?
-    private var workTask: Task<ImportReport, Never>?
+    private var workTask: Task<ImportReport, Error>?
     /// Номер поточного запуску — щоб старий скасований запуск не перезаписав стан.
     private var generation = 0
 
@@ -241,6 +241,10 @@ final class SorterModel {
                 phase = .ready(plan)
             } catch is CancellationError {
                 // скасовано — нічого не робимо
+            } catch PlannerError.overlappingFolders {
+                guard generation == gen else { return }
+                phase = .failed(.system(t("Виберіть окремі папки, не вкладені одна в одну.",
+                                          "Choose separate folders that aren't inside each other.")))
             } catch PlannerError.notAFolder(let url) {
                 guard generation == gen else { return }
                 phase = .failed(.folderMissing(url))
@@ -285,20 +289,12 @@ final class SorterModel {
     // MARK: - Імпорт
 
     private func runImport(_ plan: SortPlan) {
-        do {
-            try Importer.checkSpace(for: plan)
-        } catch ImportError.notEnoughSpace(let needed, let available) {
-            phase = .failed(.notEnoughSpace(needed: needed, available: available))
-            return
-        } catch {
-            phase = .failed(.system(error.localizedDescription))
-            return
-        }
         generation += 1
         let gen = generation
         phase = .importing(ImportProgress())
 
         let work = Task.detached(priority: .userInitiated) {
+            try Importer.checkSpace(for: plan)
             var lastUpdate = Date.distantPast
             return Importer().run(plan) { progress in
                 // Оновлюємо екран не частіше ніж 10 разів на секунду.
@@ -313,11 +309,17 @@ final class SorterModel {
         }
         workTask = work
         task = Task {
-            let report = await work.value
+            let result = await work.result
             guard generation == gen else { return }
-            phase = .imported(report, nil)
-            if !report.verified.isEmpty && !report.cancelled {
-                askDelete = true
+            workTask = nil
+            switch result {
+            case .success(let report):
+                phase = .imported(report, nil)
+                askDelete = !report.verified.isEmpty && !report.cancelled
+            case .failure(ImportError.notEnoughSpace(let needed, let available)):
+                phase = .failed(.notEnoughSpace(needed: needed, available: available))
+            case .failure(let error):
+                phase = .failed(.system(error.localizedDescription))
             }
         }
     }

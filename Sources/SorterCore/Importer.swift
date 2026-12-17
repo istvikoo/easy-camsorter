@@ -75,7 +75,7 @@ public struct Importer: Sendable {
     /// Скільки місця потрібно для нових файлів.
     public static func bytesNeeded(for plan: SortPlan) -> Int64 {
         plan.items.reduce(0) { sum, item in
-            if case .move = item.action { return sum + (fileSize(item.source) ?? 0) }
+            if case .move = item.action { return sum + item.size }
             return sum
         }
     }
@@ -88,6 +88,7 @@ public struct Importer: Sendable {
     /// Перевіряє, що на диску вистачить місця (із запасом 1 ГБ).
     public static func checkSpace(for plan: SortPlan) throws {
         let needed = bytesNeeded(for: plan)
+        guard needed > 0 else { return }
         var probe = plan.destinationRoot
         while !FileManager.default.fileExists(atPath: probe.path), probe.pathComponents.count > 1 {
             probe.deleteLastPathComponent()
@@ -100,7 +101,8 @@ public struct Importer: Sendable {
     public func run(_ plan: SortPlan, progress: (ImportProgress) -> Void = { _ in }) -> ImportReport {
         var report = ImportReport()
         var state = ImportProgress()
-        let work = plan.items.filter {
+        var failed = Set<URL>()
+        let work = plan.executionOrder.filter {
             switch $0.action {
             case .move, .alreadyImported: return true
             default: return false
@@ -108,7 +110,7 @@ public struct Importer: Sendable {
         }
         report.skipped = plan.items.count - work.count
         state.filesTotal = work.count
-        state.bytesTotal = work.reduce(0) { $0 + (Self.fileSize($1.source) ?? 0) }
+        state.bytesTotal = work.reduce(0) { $0 + $1.size }
         progress(state)
 
         for item in work {
@@ -120,6 +122,9 @@ public struct Importer: Sendable {
                 progress(state)
             }
             do {
+                if let primary = item.companionOf, failed.contains(primary) {
+                    throw SortReport.Failure.Reason.primaryFailed
+                }
                 switch item.action {
                 case .move(let dest):
                     let copy = try copyVerified(from: item.source, to: dest, onBytes: onBytes)
@@ -136,11 +141,8 @@ public struct Importer: Sendable {
                             source: item.source, destination: existing, size: size,
                             sourceModified: Self.modificationDate(item.source), digest: Data(sourceDigest)))
                     } else {
-                        // Та сама назва й розмір, але інший вміст — копіюємо поруч з номером.
-                        let copy = try copyVerified(from: item.source, to: existing, onBytes: { _ in })
-                        report.copied[item.kind, default: 0] += 1
-                        report.bytesCopied += copy.size
-                        report.verified.append(copy)
+                        // Після сканування змінився файл. Не розриваємо пару новою назвою.
+                        throw ImportError.checksumMismatch
                     }
                 default:
                     break
@@ -149,6 +151,7 @@ public struct Importer: Sendable {
                 report.cancelled = true
                 break
             } catch {
+                failed.insert(item.source)
                 report.failures.append(.init(file: item.source, error: error))
             }
             state.filesDone += 1
@@ -158,7 +161,7 @@ public struct Importer: Sendable {
     }
 
     /// Видаляє з картки лише перевірені файли. Перед кожним видаленням ще раз упевнюється,
-    /// що копія на місці й має той самий розмір, а оригінал не змінився: ще раз читає його
+    /// що копія має той самий SHA-256, а оригінал не змінився: ще раз читає його
     /// з картки (в обхід кешу) і звіряє контрольну суму. Так ловимо й збої читання картки,
     /// які під час копіювання дали б однаково хибні дані і в копію, і в її перевірку.
     public static func deleteOriginals(_ copies: [VerifiedCopy], progress: (DeleteReport, Int) -> Void = { _, _ in }) -> DeleteReport {
@@ -170,7 +173,8 @@ public struct Importer: Sendable {
                 progress(report, copies.count)
             }
             guard fm.fileExists(atPath: copy.source.path) else { continue }   // уже немає
-            guard fileSize(copy.destination) == copy.size else {
+            guard copy.destination.resolvingSymlinksInPath() != copy.source.resolvingSymlinksInPath(),
+                  fileSize(copy.destination) == copy.size else {
                 report.kept.append(.init(file: copy.source, reason: .copyMissing))
                 continue
             }
@@ -183,7 +187,17 @@ public struct Importer: Sendable {
                     report.kept.append(.init(file: copy.source, reason: .checksumMismatch))
                     continue
                 }
-                try fm.removeItem(at: copy.source)
+                guard try Data(digest(of: copy.destination, uncached: true)) == copy.digest else {
+                    report.kept.append(.init(file: copy.source, reason: .copyMissing))
+                    continue
+                }
+                guard fileSize(copy.source) == copy.size, modificationDate(copy.source) == copy.sourceModified else {
+                    report.kept.append(.init(file: copy.source, reason: .sourceChanged))
+                    continue
+                }
+                guard unlink(copy.source.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
                 report.deleted += 1
             } catch {
                 report.kept.append(.init(file: copy.source, error: error))
@@ -241,7 +255,7 @@ public struct Importer: Sendable {
         }
 
         let sourceDigest = hasher.finalize()
-        guard try Self.digest(of: temp, uncached: true) == sourceDigest else {
+        guard size == sourceSize, try Self.digest(of: temp, uncached: true) == sourceDigest else {
             throw ImportError.checksumMismatch
         }
 
@@ -251,10 +265,10 @@ public struct Importer: Sendable {
         if let created { newAttrs[.creationDate] = created }
         try fm.setAttributes(newAttrs, ofItemAtPath: temp.path)
 
-        let final = Executor.freeURL(near: dest)
-        try fm.moveItem(at: temp, to: final)
+        try Task.checkCancellation()
+        try fm.moveItem(at: temp, to: dest)
         finished = true
-        return VerifiedCopy(source: source, destination: final, size: size, sourceModified: modified,
+        return VerifiedCopy(source: source, destination: dest, size: size, sourceModified: modified,
                             digest: Data(sourceDigest))
     }
 

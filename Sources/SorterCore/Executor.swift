@@ -7,7 +7,8 @@ public struct SortReport: Sendable {
         public let reason: Reason
 
         /// Причина — кодом, а текст підбирає інтерфейс потрібною мовою.
-        public enum Reason: Sendable, Equatable {
+        public enum Reason: Error, Equatable {
+            case primaryFailed
             case checksumMismatch   // копія не збіглася з оригіналом
             case copyMissing        // копії немає або вона змінилася
             case sourceChanged      // файл на картці змінився після імпорту
@@ -22,7 +23,9 @@ public struct SortReport: Sendable {
 
         init(file: URL, error: Error) {
             self.file = file
-            if case ImportError.checksumMismatch = error {
+            if let failure = error as? Reason {
+                reason = failure
+            } else if case ImportError.checksumMismatch = error {
                 reason = .checksumMismatch
             } else if case ImportError.notEnoughSpace = error {
                 reason = .notEnoughSpace
@@ -55,7 +58,8 @@ public struct Executor: Sendable {
         let fm = FileManager.default
         var report = SortReport()
         var touchedDirs = Set<URL>()
-        let work = plan.items.filter {
+        var failed = Set<URL>()
+        let work = plan.executionOrder.filter {
             if case .move = $0.action { return true }
             return $0.action == .trash
         }
@@ -70,11 +74,13 @@ public struct Executor: Sendable {
 
         for (n, item) in work.enumerated() {
             do {
+                if let primary = item.companionOf, failed.contains(primary) {
+                    throw SortReport.Failure.Reason.primaryFailed
+                }
                 switch item.action {
                 case .move(let dest):
                     try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    let target = Self.freeURL(near: dest)
-                    try fm.moveItem(at: item.source, to: target)
+                    try fm.moveItem(at: item.source, to: dest)
                     report.moved[item.kind, default: 0] += 1
                 case .trash:
                     try trash(item.source)
@@ -84,6 +90,7 @@ public struct Executor: Sendable {
                 }
                 touchedDirs.insert(item.source.deletingLastPathComponent().standardizedFileURL)
             } catch {
+                failed.insert(item.source)
                 report.failures.append(.init(file: item.source, error: error))
             }
             progress(n + 1, work.count)
@@ -93,43 +100,26 @@ public struct Executor: Sendable {
         return report
     }
 
-    /// Якщо за час між планом і виконанням назву хтось зайняв — шукаємо наступну вільну.
-    static func freeURL(near url: URL) -> URL {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return url }
-        let dir = url.deletingLastPathComponent()
-        let stem = url.deletingPathExtension().lastPathComponent
-        let ext = url.pathExtension
-        var counter = 1
-        while true {
-            let name = ext.isEmpty ? "\(stem)_\(counter)" : "\(stem)_\(counter).\(ext)"
-            let candidate = dir.appendingPathComponent(name)
-            if !fm.fileExists(atPath: candidate.path) { return candidate }
-            counter += 1
-        }
-    }
-
     /// Видаляє папки, які спорожніли після переміщення (і їхніх порожніх батьків).
     /// Папки, з яких нічого не забирали, не чіпаємо. Саму вибрану папку не видаляємо.
     static func removeEmptyFolders(startingAt dirs: Set<URL>, root: URL) -> Int {
         let fm = FileManager.default
         let rootPath = root.standardizedFileURL.path
         var removed = 0
-        var queue = dirs.sorted { $0.pathComponents.count > $1.pathComponents.count }
-        var visited = Set<String>()
-
-        while !queue.isEmpty {
-            let dir = queue.removeFirst()
-            let path = dir.standardizedFileURL.path
-            guard path != rootPath, path.hasPrefix(rootPath + "/"), visited.insert(path).inserted else { continue }
-            guard var contents = try? fm.contentsOfDirectory(atPath: path) else { continue }
-            if contents == [".DS_Store"] {
-                try? fm.removeItem(atPath: path + "/.DS_Store")
-                contents = []
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        var candidates = Set<String>()
+        for dir in dirs {
+            var path = dir.standardizedFileURL.path
+            while path != rootPath, path.hasPrefix(prefix), candidates.insert(path).inserted {
+                path = (path as NSString).deletingLastPathComponent
             }
-            guard contents.isEmpty, (try? fm.removeItem(atPath: path)) != nil else { continue }
-            removed += 1
-            queue.append(dir.deletingLastPathComponent())
+        }
+        // Батьківський шлях завжди є префіксом дочірнього.
+        for path in candidates.sorted(by: >) {
+            if (try? fm.contentsOfDirectory(atPath: path)) == [".DS_Store"] {
+                _ = unlink(path + "/.DS_Store")
+            }
+            if rmdir(path) == 0 { removed += 1 }
         }
         return removed
     }

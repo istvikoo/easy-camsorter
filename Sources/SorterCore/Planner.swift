@@ -16,6 +16,7 @@ public struct PlannedItem: Identifiable, Sendable {
     public let kind: FileKind
     public let capture: CaptureDay?
     public let action: Action
+    public let size: Int64
     /// Для .xmp/.gyroflow — основний файл (RAW чи відео), за яким вони йдуть.
     public var companionOf: URL? = nil
 
@@ -41,6 +42,7 @@ public struct PlanSummary: Sendable, Equatable {
     /// Скільки з переміщуваних файлів отримали дату зміни файлу, а не дату зйомки.
     public var usesFileDate = 0
     public var renamed = 0
+    public var bytesToCopy: Int64 = 0
     /// Імпорт: файли, які вже є в папці призначення (їх лише перевіримо).
     public var alreadyImported = 0
     public var isImport = false
@@ -61,12 +63,18 @@ public struct SortPlan: Sendable {
 
     public var isImport: Bool { root != destinationRoot }
 
+    // Супровідні файли обробляємо лише після результату основних.
+    var executionOrder: [PlannedItem] {
+        items.filter { $0.companionOf == nil } + items.filter { $0.companionOf != nil }
+    }
+
     public var summary: PlanSummary {
         var s = PlanSummary()
         s.isImport = isImport
         for item in items {
             switch item.action {
             case .move:
+                if isImport { s.bytesToCopy += item.size }
                 s.toMove[item.kind, default: 0] += 1
                 if item.warnsAboutFileDate { s.usesFileDate += 1 }
                 if item.isRenamed { s.renamed += 1 }
@@ -114,9 +122,11 @@ public struct SortPlan: Sendable {
 
 public enum PlannerError: LocalizedError {
     case notAFolder(URL)
+    case overlappingFolders
 
     public var errorDescription: String? {
         switch self {
+        case .overlappingFolders: return "Папки джерела та призначення мають бути окремими й не вкладеними одна в одну."
         case .notAFolder(let url): return "Папку не знайдено: \(url.path)"
         }
     }
@@ -142,43 +152,65 @@ public struct Planner: Sendable {
         let root = root.standardizedFileURL.resolvingSymlinksInPath()
         let destination = importInto.map { $0.standardizedFileURL.resolvingSymlinksInPath() } ?? root
         // На картці пакети (напр. AVCHD у Sony) містять відео — туди теж заходимо.
-        let files = try Self.listFiles(in: root, skipPackages: importInto == nil)
+        if importInto != nil {
+            let from = root.pathComponents.map { $0.lowercased() }
+            let to = destination.pathComponents.map { $0.lowercased() }
+            guard !from.starts(with: to), !to.starts(with: from) else { throw PlannerError.overlappingFolders }
+        }
+        let (files, sizes) = try Self.listFiles(in: root, skipPackages: importInto == nil)
         let kinds = files.map(FileKind.of)
 
         let captures = try await readDates(files: files, kinds: kinds, progress: progress)
 
-        var builder = PlanBuilder(root: destination, naming: naming, isImport: destination != root)
+        var builder = PlanBuilder(root: destination, naming: naming, isImport: importInto != nil, sizes: sizes)
         // Спершу основні файли, потім .xmp/.gyroflow — щоб вони пішли за своїми RAW/відео.
         for i in files.indices where !kinds[i].isSidecar {
-            builder.addPrimary(index: i, url: files[i], kind: kinds[i], capture: captures[i])
+            try Task.checkCancellation()
+            try builder.addPrimary(index: i, url: files[i], kind: kinds[i], capture: captures[i])
         }
         for i in files.indices where kinds[i].isSidecar {
-            builder.addSidecar(index: i, url: files[i], kind: kinds[i], capture: captures[i])
+            try Task.checkCancellation()
+            try builder.addSidecar(index: i, url: files[i], kind: kinds[i], capture: captures[i])
         }
         return SortPlan(root: root, destinationRoot: destination, naming: naming,
                         items: builder.items.sorted { $0.id < $1.id })
     }
 
-    static func listFiles(in root: URL, skipPackages: Bool = true) throws -> [URL] {
+    private static func listFiles(in root: URL, skipPackages: Bool) throws -> ([URL], [URL: Int64]) {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
             throw PlannerError.notAFolder(root)
         }
-        let keys: [URLResourceKey] = [.isRegularFileKey]
+        let keys: Set<URLResourceKey> = skipPackages ? [.isRegularFileKey] : [.isRegularFileKey, .fileSizeKey]
+        var sizes: [URL: Int64] = [:]
+        var scanError: Error?
         guard let enumerator = FileManager.default.enumerator(
             at: root,
-            includingPropertiesForKeys: keys,
+            includingPropertiesForKeys: Array(keys),
             // Не заходимо в пакети (бібліотеку «Фото», .app тощо) і пропускаємо приховані файли.
-            options: skipPackages ? [.skipsHiddenFiles, .skipsPackageDescendants] : [.skipsHiddenFiles]
-        ) else { return [] }
+            options: skipPackages ? [.skipsHiddenFiles, .skipsPackageDescendants] : [.skipsHiddenFiles],
+            errorHandler: { _, error in
+                scanError = error
+                return false
+            }
+        ) else { throw CocoaError(.fileReadUnknown) }
 
         var result: [URL] = []
         for case let url as URL in enumerator {
-            if (try? url.resourceValues(forKeys: Set(keys)))?.isRegularFile == true {
-                result.append(url.standardizedFileURL)
+            try Task.checkCancellation()
+            let values = try url.resourceValues(forKeys: keys)
+            if values.isRegularFile == true {
+                let file = url.standardizedFileURL
+                result.append(file)
+                if !skipPackages {
+                    guard let size = values.fileSize else { throw CocoaError(.fileReadUnknown, userInfo: [NSURLErrorKey: url]) }
+                    sizes[file] = Int64(size)
+                }
             }
         }
-        return result.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        if let scanError { throw scanError }
+        result.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        return (result, sizes)
     }
 
     private func readDates(
@@ -222,6 +254,7 @@ struct PlanBuilder {
     let root: URL           // куди кладемо
     let naming: FolderNaming
     let isImport: Bool
+    let sizes: [URL: Int64]
     var items: [PlannedItem] = []
     /// Шляхи, які вже зайняті файлами з цього плану.
     var reserved = Set<String>()
@@ -239,13 +272,14 @@ struct PlanBuilder {
         let newName: String     // назва після переміщення
     }
 
-    init(root: URL, naming: FolderNaming, isImport: Bool) {
+    init(root: URL, naming: FolderNaming, isImport: Bool, sizes: [URL: Int64]) {
         self.root = root
         self.naming = naming
         self.isImport = isImport
+        self.sizes = sizes
     }
 
-    mutating func addPrimary(index: Int, url: URL, kind: FileKind, capture: CaptureDay?) {
+    mutating func addPrimary(index: Int, url: URL, kind: FileKind, capture: CaptureDay?) throws {
         switch kind {
         case .other:
             return add(index, url, kind, nil, .skipUnsupported)
@@ -266,19 +300,20 @@ struct PlanBuilder {
         } else {
             // Назва RAW/відео має бути вільною разом з назвами його супровідних файлів:
             // інакше новий IMG_1.CR3 опиниться поруч зі старим чужим IMG_1.xmp.
-            let action = place(name, in: destDir, source: url, companions: { Self.companionNames(for: $0, kind: kind) })
+            let action = try place(name, in: destDir, source: url, companions: { Self.companionNames(for: $0, kind: kind) })
             newName = action.destinationName
             add(index, url, kind, capture, action.action)
         }
         let primary = Primary(source: url, name: name, kind: kind, capture: capture, destDir: destDir, newName: newName)
-        primaries[key(url.deletingLastPathComponent()), default: []].append(primary)
+        primaries[key(url), default: []].append(primary)
+        primaries[key(url.deletingPathExtension()), default: []].append(primary)
         if kind == .video {
             videosByName[name.lowercased(), default: []].append(primary)
             videosByName[(name as NSString).deletingPathExtension.lowercased(), default: []].append(primary)
         }
     }
 
-    mutating func addSidecar(index: Int, url: URL, kind: FileKind, capture ownCapture: CaptureDay?) {
+    mutating func addSidecar(index: Int, url: URL, kind: FileKind, capture ownCapture: CaptureDay?) throws {
         let name = url.lastPathComponent
         let stem = url.deletingPathExtension().lastPathComponent   // IMG_1, IMG_1.CR3, C0001M01, GL010123
         let stems = Self.companionStems(for: stem, kind: kind)
@@ -296,7 +331,7 @@ struct PlanBuilder {
             if key(url.deletingLastPathComponent()) == key(targetDir), wantedName == name {
                 return add(index, url, kind, capture, .alreadySorted, companionOf: primary.source)
             }
-            return add(index, url, kind, capture, place(wantedName, in: targetDir, source: url).action,
+            return add(index, url, kind, capture, try place(wantedName, in: targetDir, source: url).action,
                        companionOf: primary.source)
         }
 
@@ -308,7 +343,7 @@ struct PlanBuilder {
         if key(url.deletingLastPathComponent()) == key(destDir) {
             return add(index, url, kind, ownCapture, .alreadySorted)
         }
-        add(index, url, kind, ownCapture, place(name, in: destDir, source: url).action)
+        add(index, url, kind, ownCapture, try place(name, in: destDir, source: url).action)
     }
 
     /// Можливі назви основного файлу для супровідного.
@@ -369,19 +404,14 @@ struct PlanBuilder {
     }
 
     private func companion(for url: URL, stems: [String], kind: FileKind) -> Primary? {
-        var candidates = primaries[key(url.deletingLastPathComponent())] ?? []
-        // Супровідні файли відео шукають пару лише серед відео (IMG_1.xml не належить до IMG_1.JPG).
-        if kind.followsVideo { candidates = candidates.filter { $0.kind == .video } }
+        let dir = url.deletingLastPathComponent()
         for stem in stems {
-            // IMG_1.CR3.xmp → точний збіг з IMG_1.CR3
+            let matches = primaries[key(dir.appendingPathComponent(stem, isDirectory: false))] ?? []
+            let candidates = kind.followsVideo ? matches.filter { $0.kind == .video } : matches
             if let exact = candidates.first(where: { $0.name.caseInsensitiveCompare(stem) == .orderedSame }) {
                 return exact
             }
-            // IMG_1.xmp → IMG_1.<будь-що>; для .xmp перевага за RAW
-            let sameStem = candidates.filter {
-                ($0.name as NSString).deletingPathExtension.caseInsensitiveCompare(stem) == .orderedSame
-            }
-            if let found = sameStem.first(where: { $0.kind == .raw }) ?? sameStem.first { return found }
+            if let found = candidates.first(where: { $0.kind == .raw }) ?? candidates.first { return found }
         }
         return nil
     }
@@ -395,26 +425,26 @@ struct PlanBuilder {
     }
 
     /// Підбирає назву: IMG.jpg → IMG_1.jpg → IMG_2.jpg…, поки не знайдеться вільна.
-    /// При імпорті файл з тією ж назвою й розміром вважаємо вже імпортованим
-    /// (вміст звіримо контрольною сумою під час імпорту).
     /// `companions` — назви, які теж мають бути вільні, щоб узяти нову назву.
     private mutating func place(
         _ name: String, in dir: URL, source: URL,
         companions: (String) -> [String] = { _ in [] }
-    ) -> (action: PlannedItem.Action, destinationName: String) {
+    ) throws -> (action: PlannedItem.Action, destinationName: String) {
         let stem = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
-        let sourceSize = isImport ? Self.size(of: source) : nil
+        let sourceSize = sizes[source]
         var candidate = name
         var counter = 1
         while true {
-            let url = dir.appendingPathComponent(candidate)
+            try Task.checkCancellation()
+            let url = dir.appendingPathComponent(candidate, isDirectory: false)
             if !reserved.contains(key(url)) {
                 if !FileManager.default.fileExists(atPath: url.path), isFree(companions(candidate), in: dir) {
                     reserved.insert(key(url))
                     return (.move(to: url), candidate)
                 }
-                if let sourceSize, Self.size(of: url) == sourceSize {
+                if let sourceSize, Importer.fileSize(url) == sourceSize,
+                   try Self.sameContents(source, url) {
                     reserved.insert(key(url))
                     return (.alreadyImported(at: url), candidate)
                 }
@@ -431,13 +461,23 @@ struct PlanBuilder {
         }
     }
 
-    static func size(of url: URL) -> Int64? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
+    // При першій відмінності переходимо до наступного номера, не читаючи решту відео.
+    private static func sameContents(_ source: URL, _ destination: URL) throws -> Bool {
+        let a = try FileHandle(forReadingFrom: source)
+        defer { try? a.close() }
+        let b = try FileHandle(forReadingFrom: destination)
+        defer { try? b.close() }
+        while true {
+            try Task.checkCancellation()
+            let chunk = try a.read(upToCount: 1 << 20)
+            guard try b.read(upToCount: 1 << 20) == chunk else { return false }
+            if chunk == nil || chunk?.isEmpty == true { return true }
+        }
     }
 
     private mutating func add(_ id: Int, _ url: URL, _ kind: FileKind, _ capture: CaptureDay?, _ action: PlannedItem.Action,
                               companionOf: URL? = nil) {
-        items.append(PlannedItem(id: id, source: url, kind: kind, capture: capture, action: action, companionOf: companionOf))
+        items.append(PlannedItem(id: id, source: url, kind: kind, capture: capture, action: action, size: sizes[url] ?? 0, companionOf: companionOf))
     }
 
     /// Диск у macOS зазвичай не розрізняє регістр, тому порівнюємо без нього.

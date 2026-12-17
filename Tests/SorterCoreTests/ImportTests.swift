@@ -91,7 +91,8 @@ struct ImportFixture {
     try f.card.file("IMG_2.JPG", "AAA")
 
     let plan = try await f.plan()
-    #expect(plan.summary.alreadyImported == 1)      // IMG_2 — підозра за розміром
+    #expect(plan.summary.alreadyImported == 0)
+    #expect(Importer.bytesNeeded(for: plan) == 6)
     let report = Importer().run(plan)
 
     #expect(report.alreadyThere == 0)
@@ -209,4 +210,97 @@ struct ImportFixture {
     try f.card.file("IMG_1.JPG")
     let plan = try await f.plan()
     #expect(plan.excluding([]).items.count == plan.items.count)
+}
+
+@Test func damagedCopyWithSameSizeKeepsOriginal() async throws {
+    let f = ImportFixture(days: ["a.jpg": may15])
+    try f.card.file("a.jpg", "abc")
+    let report = try await f.importAll()
+    let copy = try #require(report.verified.first)
+    try Data("bad".utf8).write(to: copy.destination)
+    let result = Importer.deleteOriginals(report.verified)
+    #expect(result.kept.first?.reason == .copyMissing)
+    #expect(try f.card.read("a.jpg") == "abc")
+}
+
+@Test func overlappingImportFoldersAreRejected() async throws {
+    let t = try TempFolder()
+    try t.dir("DCIM")
+    let child = t.url.appendingPathComponent("DCIM", isDirectory: true)
+    for (source, destination) in [(t.url, t.url), (t.url, child), (child, t.url)] {
+        await #expect(throws: PlannerError.self) {
+            _ = try await Planner().makePlan(root: source, naming: .dayMonthYear, importInto: destination)
+        }
+    }
+}
+
+@Test func repeatedImportKeepsNumberedCompanions() async throws {
+    let f = ImportFixture(days: ["A.CR3": may15, "GX123.MP4": may15])
+    for (dir, name) in [("raw", "A.CR3"), ("video", "GX123.MP4")] {
+        try f.pictures.file("15 травня 2024/\(dir)/\(name)", "old")
+        try f.card.file(name, "new")
+    }
+    for name in ["A.xmp", "GX123.gyroflow", "GX123M01.XML", "GX123.THM", "GL123.LRV"] {
+        try f.card.file(name)
+    }
+    let plan = try await f.plan()
+    #expect(Importer.bytesNeeded(for: plan) == 11)
+    #expect(Importer().run(plan).totalCopied == 7)
+    for file in ["raw/A_1.xmp", "video/GX123_1.gyroflow", "video/GX123_1M01.XML",
+                 "video/GX123_1.THM", "video/proxy/GL123_1.LRV"] {
+        #expect(f.pictures.exists("15 травня 2024/\(file)"))
+    }
+    let repeatReport = try await f.importAll()
+    #expect(repeatReport.totalCopied == 0)
+    #expect(repeatReport.alreadyThere == 7)
+}
+
+@Test func cancelledCopyLeavesNoPartialFile() async throws {
+    let f = ImportFixture(days: ["a.jpg": may15])
+    try f.card.file("a.jpg", "12345678")
+    let plan = try await f.plan()
+    let report = await Task {
+        var importer = Importer()
+        importer.chunkSize = 2
+        return importer.run(plan) { progress in
+            if progress.bytesDone > 0 { withUnsafeCurrentTask { $0?.cancel() } }
+        }
+    }.value
+    #expect(report.cancelled)
+    #expect(report.verified.isEmpty)
+    #expect(f.pictures.allFiles().isEmpty)
+    #expect(try f.card.read("a.jpg") == "12345678")
+}
+
+@Test func occupiedDestinationAfterPreviewRequiresRescan() async throws {
+    let f = ImportFixture(days: ["a.jpg": may15])
+    try f.card.file("a.jpg", "new")
+    let plan = try await f.plan()
+    try f.pictures.file("15 травня 2024/a.jpg", "old")
+    let report = Importer().run(plan)
+    #expect(report.failures.count == 1)
+    #expect(report.verified.isEmpty)
+    #expect(f.pictures.allFiles() == ["15 травня 2024/a.jpg"])
+    #expect(try f.pictures.read("15 травня 2024/a.jpg") == "old")
+}
+
+@Test func failedPrimaryLeavesEarlierProxyAtSource() async throws {
+    let f = ImportFixture(days: ["GX123.MP4": may15])
+    try f.card.file("GL123.LRV")
+    try f.card.file("GX123.MP4")
+    let plan = try await f.plan()
+    try f.pictures.file("15 травня 2024/video/GX123.MP4", "other")
+    let report = Importer().run(plan)
+    #expect(report.verified.isEmpty)
+    #expect(report.failures.last?.reason == .primaryFailed)
+    #expect(f.pictures.allFiles() == ["15 травня 2024/video/GX123.MP4"])
+
+    let sortPlan = try await Planner(reader: FakeReader(days: f.days))
+        .makePlan(root: f.card.url, naming: .dayMonthYear)
+    try f.card.file("15 травня 2024/video/GX123.MP4", "other")
+    let sorted = testExecutor.run(sortPlan)
+    #expect(sorted.failures.last?.reason == .primaryFailed)
+    #expect(sorted.totalMoved == 0)
+    #expect(f.card.exists("GL123.LRV"))
+    #expect(f.card.exists("GX123.MP4"))
 }
