@@ -25,7 +25,8 @@ public struct ImportReport: Sendable {
     public var copied: [FileKind: Int] = [:]
     /// Уже були в «Зображеннях» і збіглися за вмістом.
     public var alreadyThere = 0
-    public var skipped = 0
+    /// Не імпортувалися (невідомий формат або немає дати) і лишилися на картці. Без службових файлів камери.
+    public var skipped: [URL] = []
     public var bytesCopied: Int64 = 0
     public var verified: [VerifiedCopy] = []
     public var failures: [SortReport.Failure] = []
@@ -81,8 +82,10 @@ public struct Importer: Sendable {
     }
 
     public static func availableSpace(at url: URL) -> Int64? {
-        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return values?.volumeAvailableCapacityForImportantUsage
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        // Для несистемних томів (зовнішніх дисків) macOS повертає в «ImportantUsage» 0, тому беремо більше з двох.
+        return [values?.volumeAvailableCapacityForImportantUsage, values?.volumeAvailableCapacity.map(Int64.init)]
+            .compactMap { $0 }.max()
     }
 
     /// Перевіряє, що на диску вистачить місця (із запасом 1 ГБ).
@@ -108,10 +111,13 @@ public struct Importer: Sendable {
             default: return false
             }
         }
-        report.skipped = plan.items.count - work.count
+        report.skipped = plan.items.filter {
+            ($0.action == .skipUnsupported || $0.action == .skipNoDate) && $0.kind != .junk
+        }.map(\.source)
         state.filesTotal = work.count
         state.bytesTotal = work.reduce(0) { $0 + $1.size }
         progress(state)
+        Self.removeLeftovers(of: work)
 
         for item in work {
             if Task.isCancelled { report.cancelled = true; break }
@@ -133,9 +139,19 @@ public struct Importer: Sendable {
                     report.verified.append(copy)
 
                 case .alreadyImported(let existing):
+                    // Обидва файли щойно повністю звірено під час сканування — вдруге не читаємо, якщо вони не змінилися.
+                    // Перед видаленням з картки їх однаково буде прочитано ще раз.
+                    if let (copy, existingModified) = item.scanned,
+                       Self.fileSize(item.source) == copy.size, Self.modificationDate(item.source) == copy.sourceModified,
+                       Self.fileSize(existing) == copy.size, Self.modificationDate(existing) == existingModified {
+                        state.bytesDone += copy.size
+                        report.alreadyThere += 1
+                        report.verified.append(copy)
+                        break
+                    }
                     let size = Self.fileSize(item.source) ?? 0
-                    let sourceDigest = try Self.digest(of: item.source, uncached: true, onBytes: onBytes)
-                    if try Self.digest(of: existing, uncached: true) == sourceDigest {
+                    let sourceDigest = try Self.digest(of: item.source, onBytes: onBytes)
+                    if try Self.digest(of: existing) == sourceDigest {
                         report.alreadyThere += 1
                         report.verified.append(VerifiedCopy(
                             source: item.source, destination: existing, size: size,
@@ -168,6 +184,7 @@ public struct Importer: Sendable {
         let fm = FileManager.default
         var report = DeleteReport()
         for copy in copies {
+            if Task.isCancelled { break }
             defer {
                 report.checked += 1
                 progress(report, copies.count)
@@ -183,11 +200,11 @@ public struct Importer: Sendable {
                 continue
             }
             do {
-                guard try Data(digest(of: copy.source, uncached: true)) == copy.digest else {
+                guard try Data(digest(of: copy.source)) == copy.digest else {
                     report.kept.append(.init(file: copy.source, reason: .checksumMismatch))
                     continue
                 }
-                guard try Data(digest(of: copy.destination, uncached: true)) == copy.digest else {
+                guard try Data(digest(of: copy.destination)) == copy.digest else {
                     report.kept.append(.init(file: copy.source, reason: .copyMissing))
                     continue
                 }
@@ -199,6 +216,8 @@ public struct Importer: Sendable {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
                 report.deleted += 1
+            } catch is CancellationError {
+                break
             } catch {
                 report.kept.append(.init(file: copy.source, error: error))
             }
@@ -207,6 +226,25 @@ public struct Importer: Sendable {
     }
 
     // MARK: - Копіювання
+
+    private static let tempPrefix = ".easycamsorter-", tempSuffix = ".part"
+
+    /// Прибирає недописані копії, що лишилися після аварійного завершення попереднього імпорту.
+    private static func removeLeftovers(of work: [PlannedItem]) {
+        let fm = FileManager.default
+        let dirs = Set(work.compactMap { item -> URL? in
+            switch item.action {
+            case .move(let url), .alreadyImported(let url): return url.deletingLastPathComponent()
+            default: return nil
+            }
+        })
+        for dir in dirs {
+            for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+            where name.hasPrefix(tempPrefix) && name.hasSuffix(tempSuffix) {
+                try? fm.removeItem(at: dir.appendingPathComponent(name))
+            }
+        }
+    }
 
     func copyVerified(from source: URL, to dest: URL, onBytes: (Int) -> Void) throws -> VerifiedCopy {
         let fm = FileManager.default
@@ -224,18 +262,19 @@ public struct Importer: Sendable {
         }
 
         // Коротка назва: довга назва файлу + UUID могла б перевищити ліміт у 255 байтів.
-        let temp = dir.appendingPathComponent(".easycamsorter-\(UUID().uuidString).part")
+        let temp = dir.appendingPathComponent("\(Self.tempPrefix)\(UUID().uuidString)\(Self.tempSuffix)")
         guard fm.createFile(atPath: temp.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: temp.path])
         }
         var finished = false
         defer { if !finished { try? fm.removeItem(at: temp) } }
 
-        let input = try FileHandle(forReadingFrom: source)
-        defer { try? input.close() }
         // Не кешуємо картку в пам'яті, щоб перевірка перед видаленням читала саму картку.
-        _ = fcntl(input.fileDescriptor, F_NOCACHE, 1)
+        let input = try Self.uncachedReader(source)
+        defer { try? input.close() }
         let output = try FileHandle(forWritingTo: temp)
+        // Записане теж не кешуємо: інакше перевірка нижче прочитала б його з пам'яті, а не з диска.
+        _ = fcntl(output.fileDescriptor, F_NOCACHE, 1)
         var hasher = SHA256()
         var size: Int64 = 0
         do {
@@ -255,7 +294,7 @@ public struct Importer: Sendable {
         }
 
         let sourceDigest = hasher.finalize()
-        guard size == sourceSize, try Self.digest(of: temp, uncached: true) == sourceDigest else {
+        guard size == sourceSize, try Self.digest(of: temp) == sourceDigest else {
             throw ImportError.checksumMismatch
         }
 
@@ -272,13 +311,16 @@ public struct Importer: Sendable {
                             digest: Data(sourceDigest))
     }
 
-    static func digest(of url: URL, uncached: Bool = false, onBytes: (Int) -> Void = { _ in }) throws -> SHA256.Digest {
+    static func uncachedReader(_ url: URL) throws -> FileHandle {
         let handle = try FileHandle(forReadingFrom: url)
+        _ = fcntl(handle.fileDescriptor, F_NOCACHE, 1)
+        return handle
+    }
+
+    static func digest(of url: URL, onBytes: (Int) -> Void = { _ in }) throws -> SHA256.Digest {
+        // Читаємо з диска, а не з пам'яті, щоб перевірити саме записане.
+        let handle = try uncachedReader(url)
         defer { try? handle.close() }
-        if uncached {
-            // Читаємо з диска, а не з пам'яті, щоб перевірити саме записане.
-            _ = fcntl(handle.fileDescriptor, F_NOCACHE, 1)
-        }
         var hasher = SHA256()
         while true {
             if Task.isCancelled { throw CancellationError() }

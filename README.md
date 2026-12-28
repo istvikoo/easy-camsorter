@@ -18,7 +18,7 @@ A macOS app that imports photos and videos from a camera card and sorts them int
 
 - **Import from a camera card.** Insert a card into the card reader and the app detects it. Files are copied to `~/Pictures` and sorted by date.
 - **Verified copies.** Each file is written under a temporary name, read back from disk and compared with the original by SHA-256. Only then does it get its real name.
-- **Safe card cleanup.** After the import, the app offers to delete the originals from the card. It deletes only files whose copies were verified. Right before deleting, it checks again that the copy is in place and the original hasn't changed. Then you can eject the card from the app.
+- **Safe card cleanup.** After the import, the app offers to delete the originals from the card. It deletes only files whose copies were verified. Right before deleting, it checks again that the copy is in place and the original hasn't changed. Then you can eject the card from the app. The import report also lists how many files were not recognised and are still on the card.
 - **No duplicates.** Importing the same card again doesn't create `_1` copies. Files that are already imported are only verified.
 - **Organize a folder in place.** Drop any folder into the window to sort it.
 - **Preview first.** Nothing changes until you confirm.
@@ -30,15 +30,16 @@ A macOS app that imports photos and videos from a camera card and sorts them int
 
 | Type | Extensions | Destination |
 |---|---|---|
-| Photos | jpg, jpeg, heic, png… | `<date>/` |
-| RAW | cr3, cr2, nef, arw, dng, raf… | `<date>/raw/` |
+| Photos | jpg, jpeg, heic, png, tiff… | `<date>/` |
+| RAW | cr3, cr2, nef, arw, dng, raf, gpr… | `<date>/raw/` |
 | XMP | xmp | next to its RAW file, with the same name |
-| Videos | mp4, mov, mts, avi, mkv… | `<date>/video/` |
+| Videos | mp4, mov, mts, avi, mkv, mxf, crm, insv… | `<date>/video/` |
 | Gyroflow | gyroflow | next to the video with the same name (searched across the whole folder) |
 | Video thumbnails | thm (Canon, GoPro) | next to the video |
 | Video metadata | xml (Sony `C0001M01.XML`), srt (DJI telemetry) | next to the video; only if the matching video is found |
 | Proxies | lrv (GoPro `GL…`, DJI) | `<date>/video/proxy/` |
 | NiYien gyro logs | `*_mix.bin` | `<date>/video/gyro/` (date from the file name) |
+| Audio | wav | next to the photo or video with the same name (voice memos); otherwise `<date>/audio/` when importing, and left in place when organizing a folder |
 | PSD | psd, psb | `<date>/PSD/` |
 | Canon service files | ctg, cpf | Trash (when importing, they stay on the card) |
 | Anything else | | stays where it is |
@@ -104,7 +105,7 @@ Updates are signed with an EdDSA key (Sparkle). The private key must be stored a
 
 - **Імпорт з картки камери.** Вставте картку в картрідер, і програма її побачить. Файли копіюються в «Зображення» (`~/Pictures`) і розкладаються за датами.
 - **Перевірка кожної копії.** Файл пишеться під тимчасовою назвою, потім перечитується з диска і звіряється з оригіналом за SHA-256. Лише після цього він отримує справжню назву.
-- **Безпечне очищення картки.** Після імпорту програма пропонує видалити оригінали з картки. Видаляються тільки файли з перевіреною копією. Безпосередньо перед видаленням програма ще раз перевіряє, що копія на місці, а оригінал не змінився. Потім картку можна витягнути прямо з програми.
+- **Безпечне очищення картки.** Після імпорту програма пропонує видалити оригінали з картки. Видаляються тільки файли з перевіреною копією. Безпосередньо перед видаленням програма ще раз перевіряє, що копія на місці, а оригінал не змінився. Потім картку можна витягнути прямо з програми. У звіті також видно, скільки файлів програма не розпізнала й лишила на картці.
 - **Без дублікатів.** Повторний імпорт тієї самої картки не створює копій `_1`, а лише звіряє вже імпортовані файли.
 - **Упорядкування папки на місці.** Перетягніть у вікно будь-яку папку, щоб розсортувати її.
 - **Спершу перегляд.** Нічого не змінюється, доки ви не підтвердите.
@@ -116,15 +117,16 @@ Updates are signed with an EdDSA key (Sparkle). The private key must be stored a
 
 | Тип | Розширення | Куди |
 |---|---|---|
-| Фото | jpg, jpeg, heic, png… | `<дата>/` |
-| RAW | cr3, cr2, nef, arw, dng, raf… | `<дата>/raw/` |
+| Фото | jpg, jpeg, heic, png, tiff… | `<дата>/` |
+| RAW | cr3, cr2, nef, arw, dng, raf, gpr… | `<дата>/raw/` |
 | XMP | xmp | поруч зі своїм RAW, з такою ж назвою |
-| Відео | mp4, mov, mts, avi, mkv… | `<дата>/video/` |
+| Відео | mp4, mov, mts, avi, mkv, mxf, crm, insv… | `<дата>/video/` |
 | Gyroflow | gyroflow | до відео з такою ж назвою (шукається по всій папці) |
 | Мініатюри відео | thm (Canon, GoPro) | поруч з відео |
 | Метадані відео | xml (Sony `C0001M01.XML`), srt (телеметрія DJI) | поруч з відео; лише якщо знайдено відповідне відео |
 | Проксі | lrv (GoPro `GL…`, DJI) | `<дата>/video/proxy/` |
 | Гіро-логи NiYien | `*_mix.bin` | `<дата>/video/gyro/` (дата з назви файлу) |
+| Звук | wav | поруч з фото чи відео з такою ж назвою (голосові нотатки); інакше під час імпорту — `<дата>/audio/`, а під час упорядкування папки лишається на місці |
 | PSD | psd, psb | `<дата>/PSD/` |
 | Службові файли Canon | ctg, cpf | у Кошик (під час імпорту лишаються на картці) |
 | Інше | | лишається на місці |

@@ -37,8 +37,10 @@ struct ContentView: View {
                             }
                         }
                     }
-                case .scanning(let done, let total):
-                    ProgressPane(title: model.t("Читаю дати зйомки…", "Reading capture dates…"), done: done, total: total,
+                case .scanning(let done, let total, let comparing):
+                    ProgressPane(title: comparing
+                                 ? model.t("Звіряю з уже імпортованими файлами…", "Comparing with files already imported…")
+                                 : model.t("Читаю дати зйомки…", "Reading capture dates…"), done: done, total: total,
                                  of: model.t("з", "of"), cancelTitle: model.t("Скасувати", "Cancel")) { model.reset() }
                 case .ready(let plan):
                     PlanView(plan: plan)
@@ -82,6 +84,14 @@ struct ContentView: View {
         } message: {
             Text(deletePromptText)
         }
+        .alert(model.t("Не вдалося витягнути картку", "Couldn't eject the card"),
+               isPresented: Binding(get: { model.ejectError != nil }, set: { if !$0 { model.ejectError = nil } })) {
+            Button(model.t("Спробувати ще раз", "Try again")) { model.ejectCard() }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(model.t("Можливо, її використовує інша програма. Закрийте її та спробуйте ще раз.",
+                         "Another app may be using it. Close that app and try again.") + "\n\n" + (model.ejectError ?? ""))
+        }
     }
 
     private var deletePromptText: String {
@@ -107,8 +117,6 @@ struct ContentView: View {
             let n = formatBytes(needed, model.language), a = formatBytes(available, model.language)
             return model.t("Недостатньо місця на диску: потрібно \(n), вільно \(a).",
                            "Not enough disk space: \(n) needed, \(a) available.")
-        case .ejectFailed(let message):
-            return model.t("Не вдалося витягнути картку: \(message)", "Couldn't eject the card: \(message)")
         case .system(let message):
             return message
         }
@@ -791,6 +799,13 @@ private struct ImportReportView: View {
         }
         if report.alreadyThere > 0 { out.append(model.t("Уже були імпортовані раніше", "Imported earlier") + ": \(report.alreadyThere)") }
         out.append(model.t("Перевірено копій", "Copies verified") + ": \(report.verified.count)")
+        if !report.skipped.isEmpty {
+            let formats = Dictionary(grouping: report.skipped) { $0.pathExtension.uppercased() }
+                .sorted { ($1.value.count, $0.key) < ($0.value.count, $1.key) }
+                .prefix(5).map { ($0.key.isEmpty ? "—" : $0.key) + ": \($0.value.count)" }
+            out.append(model.t("⚠️ Не імпортовано, лишилося на картці", "⚠️ Not imported, still on the card")
+                       + ": \(report.skipped.count) (" + formats.joined(separator: ", ") + ")")
+        }
         if !report.failures.isEmpty { out.append(model.t("Не вдалося скопіювати", "Couldn't copy") + ": \(report.failures.count)") }
         if let deleted {
             out.append(model.t("Видалено з картки", "Deleted from card") + ": \(deleted.deleted)")
@@ -888,7 +903,7 @@ private struct MessagePane<Actions: View>: View {
 }
 
 extension FileKind {
-    static let displayOrder: [FileKind] = [.photo, .raw, .sidecar, .psd, .video, .proxy, .videoSidecar, .thumbnail, .videoMeta, .gyroLog]
+    static let displayOrder: [FileKind] = [.photo, .raw, .sidecar, .psd, .video, .proxy, .videoSidecar, .thumbnail, .videoMeta, .gyroLog, .audio]
 
     func title(_ language: AppLanguage) -> String {
         let uk = language == .uk
@@ -903,6 +918,7 @@ extension FileKind {
         case .videoMeta: return "XML / SRT"
         case .proxy: return uk ? "Проксі" : "Proxies"
         case .gyroLog: return uk ? "Гіро-логи" : "Gyro logs"
+        case .audio: return uk ? "Звук" : "Audio"
         case .junk: return uk ? "Службові" : "Service"
         case .other: return uk ? "Інші" : "Other"
         }
@@ -920,6 +936,7 @@ extension FileKind {
         case .videoMeta: return "doc.text"
         case .proxy: return "film.stack"
         case .gyroLog: return "waveform.path.ecg"
+        case .audio: return "waveform"
         case .junk: return "trash"
         case .other: return "doc"
         }

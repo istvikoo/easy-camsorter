@@ -21,7 +21,6 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 enum Problem {
     case folderMissing(URL)
     case notEnoughSpace(needed: Int64, available: Int64)
-    case ejectFailed(String)
     case system(String)
 }
 
@@ -37,7 +36,8 @@ final class SorterModel {
         case idle
         case noCard
         case pickCard([CardVolume])
-        case scanning(done: Int, total: Int)
+        /// `comparing` — дати вже прочитано, звіряємо з раніше імпортованими файлами.
+        case scanning(done: Int, total: Int, comparing: Bool = false)
         case ready(SortPlan)
         case sorting(done: Int, total: Int)
         case finished(SortReport)
@@ -116,6 +116,8 @@ final class SorterModel {
     /// Чи можна зараз перевірити оновлення (Sparkle забороняє, поки перевірка вже йде).
     var canCheckForUpdates = true
     var askDelete = false
+    /// Чому не вдалося витягнути картку (показуємо поверх звіту, щоб його не втратити).
+    var ejectError: String?
 
     var naming: FolderNaming {
         didSet {
@@ -125,7 +127,8 @@ final class SorterModel {
     }
 
     private var task: Task<Void, Never>?
-    private var workTask: Task<ImportReport, Error>?
+    /// Зупиняє поточний імпорт або видалення.
+    private var stopWork: (() -> Void)?
     /// Номер поточного запуску — щоб старий скасований запуск не перезаписав стан.
     private var generation = 0
 
@@ -150,6 +153,12 @@ final class SorterModel {
         case .scanning, .sorting, .importing, .deleting: return true
         default: return false
         }
+    }
+
+    /// Чи зараз змінюються файли (на відміну від сканування, яке можна перервати будь-коли).
+    var isWorking: Bool {
+        if case .scanning = phase { return false }
+        return isBusy
     }
 
     var importCard: CardVolume? {
@@ -231,12 +240,15 @@ final class SorterModel {
 
         task = Task {
             do {
-                let plan = try await Planner().makePlan(root: folder, naming: naming, importInto: destination) { done, total in
+                let show: @Sendable (Int, Int, Bool) -> Void = { done, total, comparing in
                     Task { @MainActor in
                         guard self.generation == gen, case .scanning = self.phase else { return }
-                        self.phase = .scanning(done: done, total: total)
+                        self.phase = .scanning(done: done, total: total, comparing: comparing)
                     }
                 }
+                let plan = try await Planner().makePlan(
+                    root: folder, naming: naming, importInto: destination,
+                    progress: { show($0, $1, false) }, comparing: { show($0, $1, true) })
                 guard generation == gen else { return }
                 phase = .ready(plan)
             } catch is CancellationError {
@@ -263,6 +275,22 @@ final class SorterModel {
         plan.isImport ? runImport(plan) : runSort(plan)
     }
 
+    /// Запускає довгу роботу й не дає Mac заснути, доки вона триває.
+    private func startWork(_ work: @escaping @MainActor () async -> Void) {
+        task = Task {
+            let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Easy CamSorter")
+            defer { ProcessInfo.processInfo.endActivity(activity) }
+            await work()
+        }
+    }
+
+    /// Перед виходом: зупиняє імпорт чи видалення і чекає, доки поточний файл буде закрито.
+    /// Сортування триває секунди, тому його просто дочікуємося.
+    func finishBeforeQuit() async {
+        stopWork?()
+        await task?.value
+    }
+
     // MARK: - Сортування папки
 
     private func runSort(_ plan: SortPlan) {
@@ -270,7 +298,7 @@ final class SorterModel {
         let gen = generation
         phase = .sorting(done: 0, total: plan.summary.totalToMove + plan.summary.toTrash)
 
-        task = Task {
+        startWork { [self] in
             let report = await Task.detached(priority: .userInitiated) {
                 Executor().run(plan) { done, total in
                     guard done == total || done % 20 == 0 else { return }
@@ -307,11 +335,11 @@ final class SorterModel {
                 }
             }
         }
-        workTask = work
-        task = Task {
+        stopWork = { work.cancel() }
+        startWork { [self] in
             let result = await work.result
             guard generation == gen else { return }
-            workTask = nil
+            stopWork = nil
             switch result {
             case .success(let report):
                 phase = .imported(report, nil)
@@ -325,7 +353,7 @@ final class SorterModel {
     }
 
     func cancelImport() {
-        workTask?.cancel()
+        stopWork?()
     }
 
     /// Видаляє з картки лише перевірені файли.
@@ -334,18 +362,21 @@ final class SorterModel {
         generation += 1
         let gen = generation
         phase = .deleting(done: 0, total: report.verified.count)
-        task = Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                Importer.deleteOriginals(report.verified) { partial, total in
-                    let done = partial.checked
-                    guard done == total || done % 10 == 0 else { return }
-                    Task { @MainActor in
-                        guard self.generation == gen, case .deleting = self.phase else { return }
-                        self.phase = .deleting(done: done, total: total)
-                    }
+        let work = Task.detached(priority: .userInitiated) {
+            Importer.deleteOriginals(report.verified) { partial, total in
+                let done = partial.checked
+                guard done == total || done % 10 == 0 else { return }
+                Task { @MainActor in
+                    guard self.generation == gen, case .deleting = self.phase else { return }
+                    self.phase = .deleting(done: done, total: total)
                 }
-            }.value
+            }
+        }
+        stopWork = { work.cancel() }
+        startWork { [self] in
+            let result = await work.value
             guard generation == gen else { return }
+            stopWork = nil
             phase = .imported(report, result)
         }
     }
@@ -362,7 +393,7 @@ final class SorterModel {
                 }
             }.value
             if let error {
-                phase = .failed(.ejectFailed(error))
+                ejectError = error
             } else {
                 ejectedCardName = card.name
                 refreshCards()
@@ -372,7 +403,8 @@ final class SorterModel {
 
     func reset() {
         task?.cancel()
-        workTask?.cancel()
+        stopWork?()
+        stopWork = nil
         generation += 1
         folder = nil
         mode = .organize

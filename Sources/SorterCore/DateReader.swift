@@ -35,14 +35,13 @@ public struct SystemDateReader: CaptureDateReading {
         case .raw, .photo, .psd:
             if let d = Self.imageDay(url) { return CaptureDay(day: d, source: .exif) }
         case .video, .proxy:
-            // .lrv — це той самий MP4, лише меншої якості.
             if let d = await Self.videoDay(url) { return CaptureDay(day: d, source: .video) }
         case .sidecar:
             if let d = Self.xmpDay(url) { return CaptureDay(day: d, source: .xmp) }
         case .gyroLog:
             if let d = DayDate.parse(url.lastPathComponent) { return CaptureDay(day: d, source: .fileName) }
-        case .videoSidecar, .thumbnail, .videoMeta:
-            break   // дата береться з відео або з дати файлу
+        case .videoSidecar, .thumbnail, .videoMeta, .audio:
+            break   // дата береться з основного файлу або з дати файлу
         case .junk, .other:
             return nil
         }
@@ -69,7 +68,9 @@ public struct SystemDateReader: CaptureDateReading {
     }
 
     static func videoDay(_ url: URL) async -> DayDate? {
-        let asset = AVURLAsset(url: url)
+        // Це ті самі MP4, але за таким розширенням AVFoundation їх не відкриває.
+        let isMP4 = ["lrv", "insv", "crm"].contains(url.pathExtension.lowercased())
+        let asset = AVURLAsset(url: url, options: isMP4 ? [AVURLAssetOverrideMIMETypeKey: "video/mp4"] : nil)
         guard let item = try? await asset.load(.creationDate) else { return nil }
         // Рядок зберігає часовий пояс зйомки, тому він точніший за Date.
         if let text = try? await item.load(.stringValue), let d = DayDate.parse(text) {

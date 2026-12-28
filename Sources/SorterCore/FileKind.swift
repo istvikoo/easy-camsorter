@@ -11,6 +11,7 @@ public enum FileKind: String, Sendable, CaseIterable {
     case thumbnail     // .thm (мініатюра відео Canon/GoPro) → поруч з відео
     case videoMeta     // .xml (Sony), .srt (DJI) → поруч з відео; лише якщо відео знайдено
     case proxy         // .lrv (проксі GoPro/DJI) → <дата>/video/proxy/
+    case audio         // .wav: голосова нотатка чи звук → поруч з однойменним фото/відео, інакше <дата>/audio/ (лише імпорт)
     case gyroLog       // *_mix.bin (гіро-логи NiYien) → <дата>/video/gyro/
     case junk          // службові файли Canon (.ctg, .cpf) → у кошик
     case other         // усе інше лишається на місці
@@ -24,7 +25,7 @@ public enum FileKind: String, Sendable, CaseIterable {
     public static func of(extension ext: String) -> FileKind {
         switch ext.lowercased() {
         case "cr3", "cr2", "crw", "raw", "dng", "raf", "nef", "nrw", "arw", "srf", "sr2",
-             "orf", "srw", "rw2", "pef", "x3f", "3fr", "iiq", "rwl":
+             "orf", "srw", "rw2", "pef", "x3f", "3fr", "iiq", "rwl", "gpr":
             return .raw
         case "xmp":
             return .sidecar
@@ -36,12 +37,14 @@ public enum FileKind: String, Sendable, CaseIterable {
             return .videoMeta
         case "lrv":
             return .proxy
-        case "jpg", "jpeg", "jpe", "jfif", "heic", "heif", "hif", "png":
+        case "jpg", "jpeg", "jpe", "jfif", "heic", "heif", "hif", "png", "tif", "tiff":
             return .photo
         case "psd", "psb":
             return .psd
-        case "mp4", "mov", "m4v", "avi", "mts", "m2ts", "mkv", "webm", "3gp":
+        case "mp4", "mov", "m4v", "avi", "mts", "m2ts", "mkv", "webm", "3gp", "mxf", "crm", "insv":
             return .video
+        case "wav":
+            return .audio
         case "ctg", "cpf":
             return .junk
         default:
@@ -56,6 +59,7 @@ public enum FileKind: String, Sendable, CaseIterable {
         case .video, .videoSidecar, .thumbnail, .videoMeta: return "video"
         case .proxy: return "video/proxy"
         case .gyroLog: return "video/gyro"
+        case .audio: return "audio"
         case .psd: return "PSD"
         case .photo, .junk, .other: return ""
         }
@@ -69,10 +73,10 @@ public enum FileKind: String, Sendable, CaseIterable {
         }
     }
 
-    /// Супровідний файл, який іде за основним (RAW або відео).
+    /// Супровідний файл, який іде за основним (фото, RAW або відео).
     public var isSidecar: Bool {
         switch self {
-        case .sidecar, .videoSidecar, .thumbnail, .videoMeta, .proxy: return true
+        case .sidecar, .videoSidecar, .thumbnail, .videoMeta, .proxy, .audio: return true
         default: return false
         }
     }
@@ -92,7 +96,7 @@ public enum FileKind: String, Sendable, CaseIterable {
     /// Для супровідних файлів відео дата зйомки не важлива.
     public var needsCaptureDate: Bool {
         switch self {
-        case .raw, .sidecar, .photo, .psd, .video: return true
+        case .raw, .sidecar, .photo, .psd, .video, .audio: return true
         default: return false
         }
     }

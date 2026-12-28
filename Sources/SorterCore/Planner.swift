@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Що станеться з одним файлом.
@@ -19,6 +20,8 @@ public struct PlannedItem: Identifiable, Sendable {
     public let size: Int64
     /// Для .xmp/.gyroflow — основний файл (RAW чи відео), за яким вони йдуть.
     public var companionOf: URL? = nil
+    /// Для .alreadyImported — результат повної звірки під час сканування і дата зміни наявної копії.
+    var scanned: (copy: VerifiedCopy, existingModified: Date?)? = nil
 
     /// Дату взято з дати зміни файлу і про це варто попередити.
     /// Для .gyroflow дати зйомки не буває, тому їх не позначаємо.
@@ -142,12 +145,15 @@ public struct Planner: Sendable {
         self.maxConcurrency = max(1, maxConcurrency)
     }
 
-    /// - Parameter importInto: якщо задано — план імпорту (копіювання) з `root` у цю папку.
+    /// - Parameters:
+    ///   - importInto: якщо задано — план імпорту (копіювання) з `root` у цю папку.
+    ///   - comparing: прогрес звірки з уже імпортованими файлами (лише для імпорту).
     public func makePlan(
         root: URL,
         naming: FolderNaming,
         importInto: URL? = nil,
-        progress: @escaping @Sendable (_ done: Int, _ total: Int) -> Void = { _, _ in }
+        progress: @escaping @Sendable (_ done: Int, _ total: Int) -> Void = { _, _ in },
+        comparing: @Sendable (_ done: Int, _ total: Int) -> Void = { _, _ in }
     ) async throws -> SortPlan {
         let root = root.standardizedFileURL.resolvingSymlinksInPath()
         let destination = importInto.map { $0.standardizedFileURL.resolvingSymlinksInPath() } ?? root
@@ -163,14 +169,25 @@ public struct Planner: Sendable {
         let captures = try await readDates(files: files, kinds: kinds, progress: progress)
 
         var builder = PlanBuilder(root: destination, naming: naming, isImport: importInto != nil, sizes: sizes)
+        var placed = 0
+        var lastUpdate = Date.distantPast
+        func reportPlaced() {
+            placed += 1
+            guard importInto != nil, placed == files.count || Date().timeIntervalSince(lastUpdate) > 0.1 else { return }
+            lastUpdate = Date()
+            comparing(placed, files.count)
+        }
+        if importInto != nil { comparing(0, files.count) }   // перше відео може звірятися довго
         // Спершу основні файли, потім .xmp/.gyroflow — щоб вони пішли за своїми RAW/відео.
         for i in files.indices where !kinds[i].isSidecar {
             try Task.checkCancellation()
             try builder.addPrimary(index: i, url: files[i], kind: kinds[i], capture: captures[i])
+            reportPlaced()
         }
         for i in files.indices where kinds[i].isSidecar {
             try Task.checkCancellation()
             try builder.addSidecar(index: i, url: files[i], kind: kinds[i], capture: captures[i])
+            reportPlaced()
         }
         return SortPlan(root: root, destinationRoot: destination, naming: naming,
                         items: builder.items.sorted { $0.id < $1.id })
@@ -255,6 +272,8 @@ struct PlanBuilder {
     let naming: FolderNaming
     let isImport: Bool
     let sizes: [URL: Int64]
+    /// Звірені під час сканування копії (за оригіналом).
+    var scanned: [URL: (copy: VerifiedCopy, existingModified: Date?)] = [:]
     var items: [PlannedItem] = []
     /// Шляхи, які вже зайняті файлами з цього плану.
     var reserved = Set<String>()
@@ -336,7 +355,8 @@ struct PlanBuilder {
         }
 
         // .xml і .srt без свого відео — не від камери, не чіпаємо.
-        if kind.requiresCompanion { return add(index, url, kind, nil, .skipUnsupported) }
+        // Так само .wav під час упорядкування папки: це може бути музика монтажного проєкту.
+        if kind.requiresCompanion || (kind == .audio && !isImport) { return add(index, url, kind, nil, .skipUnsupported) }
 
         guard let ownCapture else { return add(index, url, kind, nil, .skipNoDate) }
         let destDir = destinationDir(for: ownCapture.day, kind: kind)
@@ -390,8 +410,9 @@ struct PlanBuilder {
     static func companionNames(for name: String, kind: FileKind) -> [String] {
         let stem = (name as NSString).deletingPathExtension
         switch kind {
-        case .raw: return ["\(stem).xmp", "\(name).xmp"]
-        case .video: return ["\(stem).gyroflow", "\(name).gyroflow", "\(stem).thm"]
+        case .raw: return ["\(stem).xmp", "\(name).xmp", "\(stem).wav"]
+        case .video: return ["\(stem).gyroflow", "\(name).gyroflow", "\(stem).thm", "\(stem).wav"]
+        case .photo: return ["\(stem).wav"]
         default: return []
         }
     }
@@ -444,7 +465,8 @@ struct PlanBuilder {
                     return (.move(to: url), candidate)
                 }
                 if let sourceSize, Importer.fileSize(url) == sourceSize,
-                   try Self.sameContents(source, url) {
+                   let copy = try Self.compare(source, url, size: sourceSize) {
+                    scanned[source] = copy
                     reserved.insert(key(url))
                     return (.alreadyImported(at: url), candidate)
                 }
@@ -462,22 +484,31 @@ struct PlanBuilder {
     }
 
     // При першій відмінності переходимо до наступного номера, не читаючи решту відео.
-    private static func sameContents(_ source: URL, _ destination: URL) throws -> Bool {
-        let a = try FileHandle(forReadingFrom: source)
+    // Повертає nil, якщо вміст різний. Читаємо повз кеш, щоб перевірка перед видаленням теж ішла з носія.
+    private static func compare(_ source: URL, _ destination: URL, size: Int64) throws -> (copy: VerifiedCopy, existingModified: Date?)? {
+        let sourceModified = Importer.modificationDate(source)
+        let existingModified = Importer.modificationDate(destination)
+        let a = try Importer.uncachedReader(source)
         defer { try? a.close() }
-        let b = try FileHandle(forReadingFrom: destination)
+        let b = try Importer.uncachedReader(destination)
         defer { try? b.close() }
+        var hasher = SHA256()
         while true {
             try Task.checkCancellation()
-            let chunk = try a.read(upToCount: 1 << 20)
-            guard try b.read(upToCount: 1 << 20) == chunk else { return false }
-            if chunk == nil || chunk?.isEmpty == true { return true }
+            let chunk = try a.read(upToCount: 1 << 20) ?? Data()
+            guard try b.read(upToCount: 1 << 20) ?? Data() == chunk else { return nil }
+            if chunk.isEmpty {
+                return (VerifiedCopy(source: source, destination: destination, size: size,
+                                     sourceModified: sourceModified, digest: Data(hasher.finalize())), existingModified)
+            }
+            hasher.update(data: chunk)
         }
     }
 
     private mutating func add(_ id: Int, _ url: URL, _ kind: FileKind, _ capture: CaptureDay?, _ action: PlannedItem.Action,
                               companionOf: URL? = nil) {
-        items.append(PlannedItem(id: id, source: url, kind: kind, capture: capture, action: action, size: sizes[url] ?? 0, companionOf: companionOf))
+        items.append(PlannedItem(id: id, source: url, kind: kind, capture: capture, action: action, size: sizes[url] ?? 0,
+                                 companionOf: companionOf, scanned: scanned[url]))
     }
 
     /// Диск у macOS зазвичай не розрізняє регістр, тому порівнюємо без нього.
