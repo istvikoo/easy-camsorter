@@ -63,6 +63,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        // Поки файли копіюються чи видаляються, робота триває й без вікна; повернути його можна з Dock.
+        !model.isWorking
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.isWorking else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = model.t("Робота з файлами ще триває", "Files are still being processed")
+        alert.informativeText = model.t("Якщо вийти, імпорт чи видалення зупиниться на поточному файлі, а сортування спершу завершиться. Уже скопійовані файли залишаться.",
+                                        "If you quit, an import or deletion stops at the current file, and sorting finishes first. Files already copied are kept.")
+        alert.addButton(withTitle: model.t("Продовжити роботу", "Keep Working"))
+        alert.addButton(withTitle: model.t("Вийти", "Quit"))
+        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        Task {
+            await model.finishBeforeQuit()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }
